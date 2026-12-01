@@ -55,6 +55,12 @@ on:
       runtime_tune:
         description: "on | off  (on = the zip also installs /data/adb/service.d/tune.sh: schedutil up_rate_limit_us 500, top-app schedtune boost 30 (raise only) + prefer_idle 1, vfs_cache_pressure 50, tcp_slow_start_after_idle 0 + tcp_fastopen 3, mmcblk0 queue rq_affinity/add_random/iostats; each one skipped if its file is missing; sysfs only, resets on reboot)"
         default: "on"
+      zram_boot_mb:
+        description: "zram size in MB that the zip sets up at every boot (installs /data/adb/service.d/zram.sh): e.g. 4096 = 4 GB zram. The script only acts if no zram swap is active after boot (this tablet's vendor fstab no longer creates one), so it is harmless if the system already made zram. Empty = nothing installed"
+        default: "4096"
+      zram_boot_algo:
+        description: "zram compression used by zram.sh: zstd (default, about 4.7x on this tablet, more free RAM, a little more CPU) | lz4 (about 3.1x, fastest) | lzo. If the kernel lacks the chosen one it falls back to lz4. Only used when zram_boot_mb is not empty"
+        default: "zstd"
       zram_lz4_dict:
         description: "on | off  EXPERIMENTAL. on = zram gets the T227U-style modular LZ4 backend plus an opt-in LZ4 dictionary (sysfs comp_dictionary_size / comp_dictionary, set before disksize). No dictionary loaded = plain lz4 as before. Saves RAM, does not make the phone faster"
         default: "off"
@@ -91,6 +97,8 @@ jobs:
       FEATURES: ${{ inputs.features }}
       PPM_GUARD: ${{ inputs.ppm_guard }}
       RUNTIME_TUNE: ${{ inputs.runtime_tune }}
+      ZRAM_BOOT_MB: ${{ inputs.zram_boot_mb }}
+      ZRAM_BOOT_ALGO: ${{ inputs.zram_boot_algo }}
       ZRAM_LZ4_DICT: ${{ inputs.zram_lz4_dict }}
       TOOLCHAIN: ${{ inputs.toolchain }}
       BUNDLE_APK: ${{ inputs.bundle_apk }}
@@ -413,6 +421,72 @@ jobs:
             fi;
           else
             ui_print "/data/adb not accessible, tune.sh not installed.";
+          fi;
+          ui_print "=========================";
+          AKEOF
+          fi
+          sh -n ak3_template/anykernel.sh
+          tail -n 22 ak3_template/anykernel.sh
+
+      # zram at boot (KernelSU service.d script inside the zip), same install method as tune.sh / the thermal watchdog.
+      # Needed because this tablet's vendor fstab (fstab.ramplus) has its zram line commented out, so no zram swap exists after boot.
+      # The script re-creates it only when /proc/swaps has no zram0. Survives a /data format because the zip puts it back at flash time.
+      - name: zram at boot (service.d script inside the zip)
+        if: ${{ inputs.zram_boot_mb != '' }}
+        run: |
+          set -e
+          case "$ZRAM_BOOT_MB" in *[!0-9]*|"") echo "::error::zram_boot_mb must be a number in MB (got '$ZRAM_BOOT_MB')"; exit 1 ;; esac
+          [ "$ZRAM_BOOT_MB" -ge 512 ] && [ "$ZRAM_BOOT_MB" -le 6144 ] || { echo "::error::zram_boot_mb must be 512-6144"; exit 1; }
+          ALGO_IN=$(echo "${ZRAM_BOOT_ALGO:-zstd}" | tr 'A-Z' 'a-z' | tr -d ' ')
+          case "$ALGO_IN" in zstd|lz4|lzo) ;; *) echo "::error::zram_boot_algo must be zstd, lz4 or lzo (got '$ZRAM_BOOT_ALGO')"; exit 1 ;; esac
+          test -f ak3_template/anykernel.sh || { echo "::error::ak3_template/anykernel.sh not found"; exit 1; }
+          mkdir -p ak3_template/tools
+          cat > ak3_template/tools/zram.sh <<'ZRAMEOF'
+          #!/system/bin/sh
+          # T225 zram at boot (KernelSU service.d). Installed by the kernel zip.
+          # Creates zram swap after boot if the system did not. Log: /data/local/tmp/zram_fix.log
+          # ALGO: zstd | lz4 | lzo (falls back to lz4 if the kernel lacks it)   SIZE_MB: zram size
+          ALGO=zstd
+          SIZE_MB=4096
+          LOG=/data/local/tmp/zram_fix.log
+          until [ "$(getprop sys.boot_completed)" = "1" ]; do sleep 2; done
+          sleep 15
+          if ! grep -q zram0 /proc/swaps; then
+            Z=/sys/block/zram0
+            swapoff /dev/block/zram0 2>/dev/null
+            echo 1 > $Z/reset
+            echo $ALGO > $Z/comp_algorithm 2>/dev/null || { echo lz4 > $Z/comp_algorithm; ALGO=lz4; }
+            echo $(( SIZE_MB * 1024 * 1024 )) > $Z/disksize
+            mkswap /dev/block/zram0 >/dev/null 2>&1
+            swapon /dev/block/zram0
+            echo "$(date) zram set up: $ALGO ${SIZE_MB} MB" >> $LOG
+          else
+            echo "$(date) zram already active, nothing to do" >> $LOG
+          fi
+          ZRAMEOF
+          sed -i "s/^SIZE_MB=[0-9]*/SIZE_MB=${ZRAM_BOOT_MB}/; s/^ALGO=.*/ALGO=${ALGO_IN}/" ak3_template/tools/zram.sh
+          chmod 755 ak3_template/tools/zram.sh
+          sh -n ak3_template/tools/zram.sh
+          grep -n '^SIZE_MB=\|^ALGO=' ak3_template/tools/zram.sh
+          if ! grep -q "T225 zram at boot" ak3_template/anykernel.sh; then
+            echo >> ak3_template/anykernel.sh
+            cat >> ak3_template/anykernel.sh <<'AKEOF'
+          ui_print " ";
+          ui_print "=== T225 zram at boot ===";
+          mount /data 2>/dev/null;
+          if [ -d /data/adb ]; then
+            mkdir -p /data/adb/service.d 2>/dev/null;
+            cp -f "$AKHOME/tools/zram.sh" /data/adb/service.d/zram.sh 2>/dev/null;
+            if [ -s /data/adb/service.d/zram.sh ]; then
+              chmod 755 /data/adb/service.d/zram.sh 2>/dev/null;
+              restorecon /data/adb/service.d/zram.sh 2>/dev/null;
+              ui_print "Installed /data/adb/service.d/zram.sh";
+              ui_print "Log: /data/local/tmp/zram_fix.log";
+            else
+              ui_print "Copy FAILED. Install tools/zram.sh by hand";
+            fi;
+          else
+            ui_print "/data/adb not accessible, zram.sh not installed.";
           fi;
           ui_print "=========================";
           AKEOF
@@ -1785,6 +1859,7 @@ jobs:
             "Thermal watchdog: ${THERMAL_HOT_C:-off} C" \
             "PPM guard: ${PPM_GUARD:-off}" \
             "Runtime tune: ${RUNTIME_TUNE:-off}" \
+            "zram at boot: ${ZRAM_BOOT_MB:-off} MB ${ZRAM_BOOT_ALGO:-zstd}" \
             "ZRAM LZ4 dict: ${ZRAM_LZ4_DICT:-off}" \
             "Kernel: ${KVER:-?}" \
             "Features: $FEATURES" \
