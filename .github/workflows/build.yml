@@ -11,7 +11,7 @@ on:
         description: "legacy | legacy-susfs | legacy-susfs-nomount | legacy-susfs-manual | legacy-susfs-nomount-manual | susfs-*   Suffix @auto (e.g. legacy-susfs-manual@auto) = driver commit auto-matched to the Manager's UAPI; @<commit> = fixed commit"
         default: "legacy-susfs-manual"
       manager_source:
-        description: "Manager to fetch when manager_apk_url is empty: kowsu (default) = latest KowSU manager | ksun = latest KernelSU-Next (KSUN) spoofed manager"
+        description: "Manager to fetch when manager_apk_url is empty: kowsu (default) = latest KowSU manager | ksun = latest KernelSU-Next (KSUN) spoofed manager | midorisu = latest MidoriSU manager (midori01/KernelSU)"
         default: "kowsu"
       manager_apk_url:
         description: "Direct link to the Manager .apk (optional; empty = automatic, see manager_source)"
@@ -508,12 +508,12 @@ jobs:
       # If that fails it falls back to the newest *spoofed* KernelSU-Next APK (with a warning).
       # The driver is NOT affected: it always comes from KSU_REF. The APK's signing cert is
       # added to the driver's accepted managers (KSU_EXTRA_CERTS) so a newer Manager is accepted.
-      - name: Fetch Manager APK (latest KowSU unless a link is given)
+      - name: Fetch Manager APK (latest KowSU / KSUN / MidoriSU, or a link)
         run: |
           mkdir -p _apk
           URL="$APK_URL"; REL_NAME=""
           SRC_M=$(echo "$MANAGER_SOURCE" | tr 'A-Z' 'a-z' | tr -d ' ')
-          case "$SRC_M" in kowsu|ksun) ;; *) echo "::error::manager_source must be 'kowsu' or 'ksun' (got '$MANAGER_SOURCE')"; exit 1 ;; esac
+          case "$SRC_M" in kowsu|ksun|midorisu) ;; *) echo "::error::manager_source must be 'kowsu', 'ksun' or 'midorisu' (got '$MANAGER_SOURCE')"; exit 1 ;; esac
           if [ -z "$URL" ] && [ "$SRC_M" = "kowsu" ]; then
             ROW=$(gh api "repos/JiuGeFaCai/ReSukiSU_CI/releases?per_page=100" \
               --jq '[.[] | select(.tag_name | startswith("KowSU_")) | select(any(.assets[]; .name | test("\\.apk$")))]
@@ -523,6 +523,16 @@ jobs:
             URL=$(printf '%s' "$ROW" | cut -f2)
             [ -z "$URL" ] && { echo "::error::manager_source=kowsu but no KowSU APK found on the mirror (use manager_apk_url or manager_source=ksun)"; exit 1; }
             echo "Latest KowSU release: $REL_NAME"
+          elif [ -z "$URL" ] && [ "$SRC_M" = "midorisu" ]; then
+            # MidoriSU (midori01/KernelSU): newest release that has an .apk (name like MidoriSU_2026.11.30_33812-release.apk)
+            ROW=$(gh api "repos/midori01/KernelSU/releases?per_page=30" \
+              --jq '[.[] | select(any(.assets[]; .name | test("\\.apk$")))]
+                    | sort_by(.published_at) | reverse | .[0] // empty
+                    | [.name, ([.assets[] | select(.name | test("\\.apk$"))][0].browser_download_url)] | @tsv' || true)
+            REL_NAME=$(printf '%s' "$ROW" | cut -f1)
+            URL=$(printf '%s' "$ROW" | cut -f2)
+            [ -z "$URL" ] && { echo "::error::manager_source=midorisu but no MidoriSU APK found in midori01/KernelSU releases (use manager_apk_url)"; exit 1; }
+            echo "Latest MidoriSU release: $REL_NAME"
           elif [ -z "$URL" ]; then
             URL=$(gh api "repos/KernelSU-Next/KernelSU-Next/releases?per_page=10" \
               --jq '[.[].assets[] | select(.name | test("spoofed.*release\\.apk$"))][0].browser_download_url // empty' || true)
