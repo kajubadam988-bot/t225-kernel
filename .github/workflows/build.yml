@@ -65,6 +65,10 @@ on:
         description: "on | off  EXPERIMENTAL. on = zram gets the T227U-style modular LZ4 backend plus an opt-in LZ4 dictionary (sysfs comp_dictionary_size / comp_dictionary, set before disksize). No dictionary loaded = plain lz4 as before. Saves RAM, does not make the phone faster"
         default: "off"
 
+      saturation:
+        description: "Display colour saturation applied at every boot (0.50-2.00, e.g. 1.30). The zip installs /data/adb/service.d/saturation.sh, which sets persist.sys.sf.color_saturation and calls SurfaceFlinger 1022 (applied 3 times after boot in case the ROM resets it). Log: /data/local/tmp/sat.log. Empty = nothing installed"
+        default: "1.30"
+
       fetch_modules:
         description: "true = also download the latest Play Integrity Fix + TrickyStore module zips and attach them to the release (install them from the KernelSU Manager; TrickyStore needs your own keybox.xml)"
         default: "true"
@@ -100,6 +104,7 @@ jobs:
       ZRAM_BOOT_MB: ${{ inputs.zram_boot_mb }}
       ZRAM_BOOT_ALGO: ${{ inputs.zram_boot_algo }}
       ZRAM_LZ4_DICT: ${{ inputs.zram_lz4_dict }}
+      SATURATION: ${{ inputs.saturation }}
       TOOLCHAIN: ${{ inputs.toolchain }}
       BUNDLE_APK: ${{ inputs.bundle_apk }}
       LLVM_URL: ${{ inputs.llvm_url }}
@@ -489,6 +494,62 @@ jobs:
             ui_print "/data/adb not accessible, zram.sh not installed.";
           fi;
           ui_print "=========================";
+          AKEOF
+          fi
+          sh -n ak3_template/anykernel.sh
+          tail -n 22 ak3_template/anykernel.sh
+
+      # Display saturation at boot (KernelSU service.d script inside the zip), same install method as zram.sh / tune.sh.
+      # The ROM (GSI) resets persist.sys.sf.color_saturation to its default after reboot, so the value is set again after boot.
+      - name: Saturation at boot (service.d script inside the zip)
+        if: ${{ inputs.saturation != '' }}
+        run: |
+          set -e
+          echo "$SATURATION" | grep -Eq '^[0-9]+(\.[0-9]+)?$' || { echo "::error::saturation must be a number like 1.30 (got '$SATURATION')"; exit 1; }
+          awk -v v="$SATURATION" 'BEGIN{exit !(v+0>=0.5 && v+0<=2.0)}' || { echo "::error::saturation must be 0.50-2.00 (got '$SATURATION')"; exit 1; }
+          test -f ak3_template/anykernel.sh || { echo "::error::ak3_template/anykernel.sh not found"; exit 1; }
+          mkdir -p ak3_template/tools
+          cat > ak3_template/tools/saturation.sh <<'SATEOF'
+          #!/system/bin/sh
+          # T225 display saturation at boot (KernelSU service.d). Installed by the kernel zip.
+          # Sets the value 3 times after boot (the ROM may reset it). Log: /data/local/tmp/sat.log
+          SAT=1.30
+          LOG=/data/local/tmp/sat.log
+          until [ "$(getprop sys.boot_completed)" = "1" ]; do sleep 2; done
+          echo "boot completed $(date), target $SAT" > $LOG
+          for D in 15 30 60; do
+            sleep $D
+            echo "before: $(getprop persist.sys.sf.color_saturation)" >> $LOG
+            setprop persist.sys.sf.color_saturation $SAT
+            service call SurfaceFlinger 1022 f $SAT >> $LOG 2>&1
+            echo "after: $(getprop persist.sys.sf.color_saturation) ($(date))" >> $LOG
+          done
+          SATEOF
+          sed -i "s/^SAT=.*/SAT=${SATURATION}/" ak3_template/tools/saturation.sh
+          chmod 755 ak3_template/tools/saturation.sh
+          sh -n ak3_template/tools/saturation.sh
+          grep -n '^SAT=' ak3_template/tools/saturation.sh
+          if ! grep -q "T225 saturation at boot" ak3_template/anykernel.sh; then
+            echo >> ak3_template/anykernel.sh
+            cat >> ak3_template/anykernel.sh <<'AKEOF'
+          ui_print " ";
+          ui_print "=== T225 saturation at boot ===";
+          mount /data 2>/dev/null;
+          if [ -d /data/adb ]; then
+            mkdir -p /data/adb/service.d 2>/dev/null;
+            cp -f "$AKHOME/tools/saturation.sh" /data/adb/service.d/saturation.sh 2>/dev/null;
+            if [ -s /data/adb/service.d/saturation.sh ]; then
+              chmod 755 /data/adb/service.d/saturation.sh 2>/dev/null;
+              restorecon /data/adb/service.d/saturation.sh 2>/dev/null;
+              ui_print "Installed /data/adb/service.d/saturation.sh";
+              ui_print "Log: /data/local/tmp/sat.log";
+            else
+              ui_print "Copy FAILED. Install tools/saturation.sh by hand";
+            fi;
+          else
+            ui_print "/data/adb not accessible, saturation.sh not installed.";
+          fi;
+          ui_print "===============================";
           AKEOF
           fi
           sh -n ak3_template/anykernel.sh
