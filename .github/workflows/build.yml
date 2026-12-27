@@ -1644,6 +1644,13 @@ jobs:
           grep -q "t225_skip_hack" "$F" || { echo "::error::f_hid.c patch did not apply"; exit 1; }
           grep -n -B2 -A2 "t225_skip_hack" "$F"
 
+      # BPF_MAP_FREEZE backport (patch_bpf.py is in the repo root).
+      - name: Patch BPF (map freeze)
+        run: |
+          set -e
+          python3 "$GITHUB_WORKSPACE/patch_bpf.py" "$WORK/src"
+          grep -q "BPF_MAP_FREEZE" "$WORK/src/kernel/bpf/syscall.c" || { echo "::error::BPF patch did not apply"; exit 1; }
+
       # Optional: PPM policy guard (idea from senposage/T227U-KernelSU-Next). Off by default.
       - name: Patch cpufreq (PPM policy guard)
         if: ${{ inputs.ppm_guard == 'on' }}
