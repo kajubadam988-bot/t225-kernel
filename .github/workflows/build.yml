@@ -740,6 +740,20 @@ jobs:
       - name: Setup (deps, toolchain, source, KernelSU-Next)
         run: bash scripts/01_setup.sh "$KSU_REF"
 
+      # NoMount v2.4.0: replace the old driver (20) that susfs_t225.patch puts in fs/nomount with the upstream one.
+      # The NoMount KernelSU module on the tablet must be v2.4.x to match.
+      - name: Update NoMount driver to v2.4.0
+        run: |
+          set -e
+          D="$WORK/src/fs/nomount"
+          if [ ! -f "$D/nomount.c" ]; then echo "no NoMount in this variant, skipped"; exit 0; fi
+          rm -rf _nomount
+          git clone -q --branch v2.4.0 https://github.com/maxsteeel/nomount _nomount
+          chmod -R u+w "$D"
+          cp _nomount/kernel/src/* "$D/"
+          grep -q 'NOMOUNT_BASE_VERSION "24"' "$D/nomount.h" || { echo "::error::NoMount v2.4.0 not copied"; exit 1; }
+          rm -rf _nomount
+
       # zram LZ4 dictionary (port of the T227U r8 lz4-dictionary work, commit e952c89, onto this 4.19.200 tree).
       # Adds drivers/block/zram/backend_lz4.[ch], a modular zcomp (zcomp_ops/params) and the sysfs files
       # comp_dictionary_size + comp_dictionary. Off by default. Runs right after Setup, BEFORE the zram size cap
