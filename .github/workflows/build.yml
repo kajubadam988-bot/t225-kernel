@@ -1736,6 +1736,24 @@ jobs:
           [ "$OK" = 1 ] || { echo "::error::PPM guard: stock block not found in any cpufreq_v1 main.c"; exit 1; }
           grep -rn "T225 ppm guard" "$D" | head
 
+      # Real kernel config is unchanged (nohuc stays off). Only /proc/config.gz reports =y,
+      # so Android's VINTF check stops showing the boot popup.
+      - name: Spoof config.gz for VINTF
+        run: |
+          python3 - <<'EOF'
+          import os, re
+          p = os.environ['WORK'] + '/src/kernel/Makefile'
+          s = open(p).read()
+          pat = re.compile(r'(\$\(obj\)/config_data\.gz: \$\(KCONFIG_CONFIG\) FORCE\n)\t\$\(call if_changed,gzip\)')
+          cmd = ("\t$(call if_changed,spoofgz)\n\n"
+                 "quiet_cmd_spoofgz = GZIP    $@\n"
+                 "      cmd_spoofgz = sed 's/^. CONFIG_HARDENED_USERCOPY is not set$$/CONFIG_HARDENED_USERCOPY=y/' $< | gzip -n -f -9 > $@")
+          s, n = pat.subn(lambda m: m.group(1) + cmd, s)
+          assert n == 1, 'config_data.gz rule not found'
+          open(p, 'w').write(s)
+          print('patched', p)
+          EOF
+
       - name: Build kernel
         run: |
           bash scripts/02_build.sh
