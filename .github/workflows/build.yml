@@ -4,14 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       kernel_base:
-        description: "4.19.325 = CIP + BakaSU + SUSFS (RanggaWbp source; ignores src_asset, ksu_ref, toolchain; adds 2501 MHz big OC) | 4.19.200b = old KernelSU-Next build"
+        description: "Build method: 4.19.200b = my own source (src_asset below, KernelSU-Next) | 4.19.325 = RanggaWbp source (BakaSU, ignores src_asset)"
         type: choice
         options: ["4.19.325", "4.19.200b"]
-        default: "4.19.325"
+        default: "4.19.200b"
       src_asset:
         description: "Source tarball in Release src-v1"
         required: false
-        default: "kernel_src_4.19.200b_nouc.tar.gz"
+        default: "kernel_src_4.19.325m.tar.gz"
       ksu_ref:
         description: "legacy | legacy-susfs | legacy-susfs-nomount | legacy-susfs-manual | legacy-susfs-nomount-manual | susfs-*   Suffix @auto (e.g. legacy-susfs-manual@auto) = driver commit auto-matched to the Manager's UAPI; @<commit> = fixed commit"
         default: "legacy-susfs-manual"
