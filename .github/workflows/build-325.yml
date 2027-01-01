@@ -1,0 +1,638 @@
+name: Build T225 kernel 4.19.325 (BakaSU + SUSFS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      src_ref:
+        description: "Tag or branch of RanggaWbp/android_kernel_samsung_ot8"
+        default: "BakaSU-SUSFS-2205524-20261228"
+      nomount_ref:
+        description: "NoMount driver tag (match your NoMount module) | master = upstream script default"
+        default: "v2.4.0"
+      features:
+        description: "bbr bbrdef perf wireguard nohuc quietpod lean lean2 nosec | none"
+        default: "bbr bbrdef perf nohuc quietpod lean"
+      iosched:
+        description: "deadline | kyber | bfq"
+        default: "bfq"
+      big_oc:
+        description: "true = big cluster 2501 MHz"
+        default: "true"
+      little_oc_mhz:
+        description: "LL top MHz, empty = stock"
+        default: "2300"
+      gpu_oc_mhz:
+        description: "GPU top MHz, empty = stock"
+        default: "750"
+      gpu_oc_volt:
+        description: "GPU top volt (82500 = 0.825 V)"
+        default: "82500"
+      thermal_hot_c:
+        description: "Thermal watchdog 60-85, empty = off"
+        default: "70"
+      runtime_tune:
+        description: "on | off"
+        default: "on"
+      zram_boot_mb:
+        description: "zram MB at boot, empty = off"
+        default: "4096"
+      zram_boot_algo:
+        description: "zstd | lz4 | lzo"
+        default: "zstd"
+      saturation:
+        description: "Display saturation, empty = off"
+        default: "1.30"
+      send_telegram:
+        description: "true | false"
+        default: "true"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      WORK: ${{ github.workspace }}/_work
+      GH_TOKEN: ${{ github.token }}
+      SRC_REF: ${{ inputs.src_ref }}
+      NOMOUNT_REF: ${{ inputs.nomount_ref }}
+      FEATURES: ${{ inputs.features }}
+      IOSCHED: ${{ inputs.iosched }}
+      BIG_OC: ${{ inputs.big_oc }}
+      LITTLE_OC_MHZ: ${{ inputs.little_oc_mhz }}
+      GPU_OC_MHZ: ${{ inputs.gpu_oc_mhz }}
+      GPU_OC_VOLT: ${{ inputs.gpu_oc_volt }}
+      THERMAL_HOT_C: ${{ inputs.thermal_hot_c }}
+      ZRAM_BOOT_MB: ${{ inputs.zram_boot_mb }}
+      ZRAM_BOOT_ALGO: ${{ inputs.zram_boot_algo }}
+      SATURATION: ${{ inputs.saturation }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev zip cpio rsync lld
+
+      - name: Source, build files, toolchain
+        run: |
+          set -e
+          gh release download src-v1 -R "$GITHUB_REPOSITORY" -p T225_GitHub_Repo_Files.zip
+          unzip -oq T225_GitHub_Repo_Files.zip -x '.github/*'
+          # keep the tablet's own DTB, like the upstream zip does
+          rm -f ak3_template/dtb
+          sed -i 's/^kernel.string=.*/kernel.string=T225 4.19.325 CIP BakaSU SUSFS OC/' ak3_template/anykernel.sh
+          git clone -q --depth 1 --branch "$SRC_REF" https://github.com/RanggaWbp/android_kernel_samsung_ot8 "$WORK/src"
+          (cd "$WORK/src" && bash scripts/fetch-external.sh)
+          mkdir -p "$HOME/tc"
+          curl -fsSL --retry 3 https://github.com/ZyCromerZ/Clang/releases/download/16.0.6-20260807-release/Clang-16.0.6-20260807.tar.gz | tar xz -C "$HOME/tc"
+          "$HOME/tc/bin/ld.lld" --version >/dev/null 2>&1 || ln -sf /usr/bin/ld.lld "$HOME/tc/bin/ld.lld"
+
+      - name: NoMount driver version
+        if: inputs.nomount_ref != 'master'
+        run: |
+          set -e
+          git clone -q --depth 1 --branch "$NOMOUNT_REF" https://github.com/maxsteeel/nomount _nomount
+          cp _nomount/kernel/src/* "$WORK/src/fs/nomount/"
+
+      - name: I/O scheduler choice (iosched input)
+        run: |
+          case "$IOSCHED" in deadline|kyber|bfq) ;; *) echo "::error::iosched must be deadline, kyber or bfq"; exit 1 ;; esac
+          python3 - <<'PY'
+          p = "scripts/04_extra_features.sh"
+          s = open(p).read()
+          if "IOSCHED_BFQ" not in s:
+              a = "      wireguard) need WIREGUARD ;;\n"
+              assert s.count(a) == 1, "verify anchor not found"
+              s = s.replace(a, a + "      bfq) need IOSCHED_BFQ; need BFQ_GROUP_IOSCHED ;;\n")
+              b = '    *) echo "04: unknown feature'
+              assert s.count(b) == 1, "apply anchor not found"
+              blk = ("    bfq)\n      need_file block/bfq-iosched.c\n"
+                     "      set_y IOSCHED_BFQ; set_y BFQ_GROUP_IOSCHED\n      ;;\n")
+              s = s.replace(b, blk + b)
+              open(p, "w").write(s)
+          PY
+          if [ "$IOSCHED" = "bfq" ] && ! echo " $FEATURES " | tr ',' ' ' | grep -q ' bfq '; then
+            if [ "$FEATURES" = "none" ]; then NEWF="bfq"; else NEWF="$FEATURES bfq"; fi
+            echo "FEATURES=$NEWF" >> "$GITHUB_ENV"
+            echo "iosched=bfq -> features: $NEWF"
+          fi
+          sed -i "s|echo deadline > \"\$q/scheduler\"|echo $IOSCHED > \"\$q/scheduler\"|" ak3_template/ramdisk/sbin/t225-perf-extra.sh
+          grep -n 'scheduler' ak3_template/ramdisk/sbin/t225-perf-extra.sh
+          grep -q "echo $IOSCHED > " ak3_template/ramdisk/sbin/t225-perf-extra.sh || { echo "::error::scheduler line not patched"; exit 1; }
+
+      - name: Thermal watchdog (service.d script inside the zip)
+        if: inputs.thermal_hot_c != ''
+        run: |
+          set -e
+          case "$THERMAL_HOT_C" in ''|*[!0-9]*) echo "::error::thermal_hot_c must be a number"; exit 1 ;; esac
+          [ "$THERMAL_HOT_C" -ge 60 ] && [ "$THERMAL_HOT_C" -le 85 ] || { echo "::error::thermal_hot_c must be 60-85"; exit 1; }
+          test -f ak3_template/anykernel.sh || { echo "::error::ak3_template/anykernel.sh not found"; exit 1; }
+          mkdir -p ak3_template/tools
+          cat > ak3_template/tools/eem_offset.sh <<'EEMEOF'
+          #!/system/bin/sh
+          # T225 OC thermal watchdog (KernelSU service.d). Installed by the kernel zip.
+          # 1 step of EEM offset = 6.25 mV, positive = higher voltage (0 = stock, works at 2501/2300 MHz).
+          OFFSET_L=0    # cpu0-3 (EEM_DET_L)
+          OFFSET_2L=0   # cpu4-7 (EEM_DET_2L)
+          HOT=70000     # millidegrees C: at/above this a real power cap (CAP1_MW) is forced
+          COOL=60000    # millidegrees C: at/below this the forced cap is released again
+          CAP1_MW=1500  # measured: THERMAL policy max OPP idx 3 (cpu0-3 2074 MHz, cpu4-7 1491 MHz)
+          CAP2_MW=1000  # measured: idx 6 (1879 / 1226 MHz), used from HOT + 6 C
+          HOT2=$((HOT + 6000))
+          LOG=/data/local/tmp/eem_wd.log
+          PPM=/proc/ppm
+
+          # Measured on the tablet (4 busy loops): budget >= 1900 mW caps nothing, 1800/1700 -> idx 1,
+          # 1600 -> 2, 1500..1300 -> 3, 1200 -> 4, 1100 -> 5, 1000 -> 6, 800 -> 9. The stock thermal driver's
+          # 2000 mW budget therefore protects very little. The PPM THERMAL policy stays ENABLED here.
+          # Below HOT: a mild stock cap (>= max power - 100 mW) is lifted by writing budget 0 to
+          # /proc/ppm/policy/thermal_limit. At/above HOT: CAP1_MW (CAP2_MW from HOT2) is forced and
+          # re-forced whenever the driver replaces it with something weaker. Released at COOL.
+
+          log() {
+            echo "$(date) $*" >> $LOG
+            [ "$(wc -c < $LOG 2>/dev/null)" -gt 100000 ] && echo "$(date) log reset" > $LOG
+          }
+
+          max_temp() {
+            T=0
+            for z in /sys/class/thermal/thermal_zone*/temp; do
+              v=$(cat $z 2>/dev/null)
+              case "$v" in ''|*[!0-9]*) continue ;; esac
+              [ "$v" -gt "$T" ] && T=$v
+            done
+            echo $T
+          }
+
+          thermal_is_off() {
+            grep PPM_POLICY_THERMAL $PPM/policy_status 2>/dev/null | grep -qi disabled
+          }
+
+          get_limit() {
+            N=$(sed -n 's/^limited power = //p' $PPM/policy/thermal_limit 2>/dev/null)
+            A=$(sed -n 's/^PPM thermal activate = //p' $PPM/policy/thermal_limit 2>/dev/null)
+            MAXP=$(sed -n 's/^max power = //p' $PPM/policy/thermal_cur_power 2>/dev/null)
+            [ -n "$N" ] || N=0
+            [ -n "$A" ] || A=0
+            [ -n "$MAXP" ] || MAXP=2020
+          }
+
+          wd_step() {
+            T=$(max_temp)
+            if thermal_is_off; then
+              echo 4 1 > $PPM/policy_status
+              log "policy was off -> enabled"
+            fi
+            if [ "$T" -ge "$HOT" ]; then STATE=hot
+            elif [ "$T" -le "$COOL" ]; then STATE=cool
+            fi
+            get_limit
+            if [ "$STATE" = "cool" ]; then
+              if [ "$A" = "1" ] && { [ "$N" -ge $((MAXP - 100)) ] || [ "$N" -eq "$CAP1_MW" ] || [ "$N" -eq "$CAP2_MW" ]; }; then
+                echo 0 > $PPM/policy/thermal_limit
+                log "cool $T mC: cap ($N mW) released"
+              fi
+            else
+              WANT=$CAP1_MW
+              [ "$T" -ge "$HOT2" ] && WANT=$CAP2_MW
+              if [ "$A" != "1" ] || [ "$N" -gt "$WANT" ]; then
+                echo $WANT > $PPM/policy/thermal_limit
+                log "HOT $T mC: cap $WANT mW forced"
+              fi
+            fi
+          }
+
+          start_watchdog() {
+            while [ "$(getprop sys.boot_completed)" != "1" ]; do sleep 5; done
+            sleep 30
+
+            echo $OFFSET_L > /proc/eem/EEM_DET_L/eem_offset
+            echo $OFFSET_2L > /proc/eem/EEM_DET_2L/eem_offset
+
+            # PPM THERMAL is idx 4 in policy_status (it is [5] in dump_policy_list); keep it enabled
+            echo 4 1 > $PPM/policy_status
+            echo "$(date) boot: full OC below $((HOT / 1000)) C, power cap $CAP1_MW mW above ($CAP2_MW mW from $((HOT2 / 1000)) C)" > $LOG
+
+            (
+              STATE=cool
+              while true; do
+                wd_step
+                sleep 3
+              done
+            ) &
+          }
+
+          [ "$WD_LIB" = "1" ] || start_watchdog
+          EEMEOF
+          sed -i "s/^HOT=[0-9]*/HOT=$(( THERMAL_HOT_C * 1000 ))/; s/^COOL=[0-9]*/COOL=$(( (THERMAL_HOT_C - 10) * 1000 ))/" ak3_template/tools/eem_offset.sh
+          chmod 755 ak3_template/tools/eem_offset.sh
+          sh -n ak3_template/tools/eem_offset.sh
+          grep -n '^HOT=\|^COOL=' ak3_template/tools/eem_offset.sh
+          if ! grep -q "T225 thermal watchdog" ak3_template/anykernel.sh; then
+            echo >> ak3_template/anykernel.sh
+            cat >> ak3_template/anykernel.sh <<'AKEOF'
+          ui_print " ";
+          ui_print "=== T225 thermal watchdog (OC) ===";
+          mount /data 2>/dev/null;
+          SVC=/data/adb/service.d;
+          if [ -d /data/adb ]; then
+            mkdir -p "$SVC" 2>/dev/null;
+            cp -f "$AKHOME/tools/eem_offset.sh" "$SVC/eem_offset.sh" 2>/dev/null;
+            if [ -s "$SVC/eem_offset.sh" ]; then
+              chmod 755 "$SVC/eem_offset.sh" 2>/dev/null;
+              restorecon "$SVC/eem_offset.sh" 2>/dev/null;
+              ui_print "Installed $SVC/eem_offset.sh";
+              ui_print "Full OC below __HOT__ C, real power cap above";
+              ui_print "Log: /data/local/tmp/eem_wd.log";
+            else
+              ui_print "Copy FAILED. Install tools/eem_offset.sh by hand";
+              ui_print "into /data/adb/service.d/ (chmod 755).";
+            fi;
+          else
+            ui_print "/data/adb not accessible (encrypted?), not installed.";
+            ui_print "Copy tools/eem_offset.sh from the zip to";
+            ui_print "/data/adb/service.d/ by hand (chmod 755).";
+          fi;
+          ui_print "=================================";
+          AKEOF
+            sed -i "s/__HOT__/$THERMAL_HOT_C/" ak3_template/anykernel.sh
+          fi
+          sh -n ak3_template/anykernel.sh
+          tail -n 24 ak3_template/anykernel.sh
+
+      - name: Runtime tune (service.d script inside the zip)
+        if: ${{ inputs.runtime_tune == 'on' }}
+        run: |
+          set -e
+          test -f ak3_template/anykernel.sh || { echo "::error::ak3_template/anykernel.sh not found"; exit 1; }
+          mkdir -p ak3_template/tools
+          cat > ak3_template/tools/tune.sh <<'TUNEEOF'
+          #!/system/bin/sh
+          # T225 runtime tuning (KernelSU service.d). Safe: every setting is optional,
+          # skipped if its sysfs file is missing, and logged as "old -> new".
+          # Nothing is permanent: sysfs values reset on reboot. To remove: rm this file, reboot.
+          # An empty value below = that setting is skipped.
+          UP_RATE_US=500        # schedutil: how often frequency may RISE (smaller = snappier)
+          # DOWN_RATE_US is left alone on purpose (keeps frequency from dropping too fast/slow)
+          STUNE_BOOST=30        # /dev/stune/top-app/schedtune.boost, only RAISED to this value, never lowered
+          PREFER_IDLE=1         # /dev/stune/top-app/schedtune.prefer_idle: foreground threads go to idle CPUs first
+          VFS_PRESSURE=50       # vm.vfs_cache_pressure (default 100): keep dentry/inode cache longer
+          RQ_AFFINITY=2         # mmcblk0 queue: complete I/O on the submitting CPU
+          ADD_RANDOM=0          # mmcblk0 queue: do not feed the entropy pool from disk I/O
+          IOSTATS=0             # mmcblk0 queue: no per-request I/O accounting (less overhead)
+          TCP_SSAI=0            # net.ipv4.tcp_slow_start_after_idle: keep full speed after a short pause
+          TCP_FASTOPEN=3        # net.ipv4.tcp_fastopen: client+server TCP Fast Open (default 1 = client only)
+          ROOT=${TUNE_ROOT:-}   # only for testing; empty on the phone
+          LOG=${TUNE_LOG:-/data/local/tmp/tune.log}
+
+          log() { echo "$(date) $*" >> "$LOG"; }
+
+          setv() {  # setv <file> <value>
+            f="$1"; v="$2"
+            [ -w "$f" ] || { log "skip (not writable): $f"; return 1; }
+            old=$(cat "$f" 2>/dev/null)
+            if [ "$old" = "$v" ]; then log "unchanged $f = $v"; return 0; fi
+            if echo "$v" > "$f" 2>/dev/null; then
+              new=$(cat "$f" 2>/dev/null)
+              log "$f: $old -> $new"
+            else
+              log "FAILED write $v to $f (was $old)"
+            fi
+          }
+
+          raisev() {  # raisev <file> <minimum>: write only if the current number is lower
+            f="$1"; m="$2"
+            [ -w "$f" ] || { log "skip (not writable): $f"; return 1; }
+            cur=$(cat "$f" 2>/dev/null)
+            case "$cur" in ''|*[!0-9-]*) log "skip (not a number: '$cur'): $f"; return 1 ;; esac
+            if [ "$cur" -ge "$m" ]; then log "unchanged $f = $cur (already >= $m)"; return 0; fi
+            setv "$f" "$m"
+          }
+
+          run() {
+            if [ -z "$TUNE_NOWAIT" ]; then
+              while [ "$(getprop sys.boot_completed)" != "1" ]; do sleep 5; done
+              sleep 45   # after eem_offset.sh and the boot rush
+            fi
+            echo "$(date) tune start" > "$LOG"
+
+            # schedutil rate limit. T225 kernel: tunables are GLOBAL in
+            #    /sys/devices/system/cpu/cpufreq/schedutil/ (not per policy).
+            USING=0
+            for p in $ROOT/sys/devices/system/cpu/cpufreq/policy*; do
+              [ "$(cat $p/scaling_governor 2>/dev/null)" = "schedutil" ] && USING=1
+            done
+            G=$ROOT/sys/devices/system/cpu/cpufreq/schedutil
+            if [ -n "$UP_RATE_US" ]; then
+              if [ "$USING" = "1" ] && [ -e "$G/up_rate_limit_us" ]; then
+                setv "$G/up_rate_limit_us" "$UP_RATE_US"
+              else
+                log "schedutil not active or no up_rate_limit_us, no rate-limit change"
+              fi
+            fi
+
+            # top-app boost (schedtune): helps the foreground app's threads get bigger/faster CPUs.
+            if [ -n "$STUNE_BOOST" ]; then
+              B=$ROOT/dev/stune/top-app/schedtune.boost
+              if [ -e "$B" ]; then raisev "$B" "$STUNE_BOOST"; else log "no schedtune top-app boost file here, skipped"; fi
+            fi
+            if [ -n "$PREFER_IDLE" ]; then
+              PI=$ROOT/dev/stune/top-app/schedtune.prefer_idle
+              if [ -e "$PI" ]; then setv "$PI" "$PREFER_IDLE"; else log "no schedtune top-app prefer_idle file here, skipped"; fi
+            fi
+
+            # page-cache / dentry pressure
+            [ -n "$VFS_PRESSURE" ] && setv "$ROOT/proc/sys/vm/vfs_cache_pressure" "$VFS_PRESSURE"
+          
+            # network (TCP)
+            [ -n "$TCP_SSAI" ] && setv "$ROOT/proc/sys/net/ipv4/tcp_slow_start_after_idle" "$TCP_SSAI"
+            [ -n "$TCP_FASTOPEN" ] && setv "$ROOT/proc/sys/net/ipv4/tcp_fastopen" "$TCP_FASTOPEN"
+
+            # eMMC queue
+            Q=$ROOT/sys/block/mmcblk0/queue
+            if [ -d "$Q" ]; then
+              [ -n "$RQ_AFFINITY" ] && setv "$Q/rq_affinity" "$RQ_AFFINITY"
+              [ -n "$ADD_RANDOM" ] && setv "$Q/add_random" "$ADD_RANDOM"
+              [ -n "$IOSTATS" ] && setv "$Q/iostats" "$IOSTATS"
+            else
+              log "no mmcblk0 queue dir, I/O settings skipped"
+            fi
+
+            # diagnostics only (nothing is written): what boost interfaces exist here
+            log "info perfmgr: $(ls $ROOT/proc/perfmgr 2>/dev/null | tr '\n' ' ')"
+            log "info stune groups: $(ls $ROOT/dev/stune 2>/dev/null | tr '\n' ' ')"
+            log "tune done"
+          }
+
+          ( run ) &
+          TUNEEOF
+          chmod 755 ak3_template/tools/tune.sh
+          sh -n ak3_template/tools/tune.sh
+          if ! grep -q "T225 runtime tune" ak3_template/anykernel.sh; then
+            echo >> ak3_template/anykernel.sh
+            cat >> ak3_template/anykernel.sh <<'AKEOF'
+          ui_print " ";
+          ui_print "=== T225 runtime tune ===";
+          mount /data 2>/dev/null;
+          if [ -d /data/adb ]; then
+            mkdir -p /data/adb/service.d 2>/dev/null;
+            cp -f "$AKHOME/tools/tune.sh" /data/adb/service.d/tune.sh 2>/dev/null;
+            if [ -s /data/adb/service.d/tune.sh ]; then
+              chmod 755 /data/adb/service.d/tune.sh 2>/dev/null;
+              restorecon /data/adb/service.d/tune.sh 2>/dev/null;
+              ui_print "Installed /data/adb/service.d/tune.sh";
+              ui_print "Log: /data/local/tmp/tune.log";
+            else
+              ui_print "Copy FAILED. Install tools/tune.sh by hand";
+            fi;
+          else
+            ui_print "/data/adb not accessible, tune.sh not installed.";
+          fi;
+          ui_print "=========================";
+          AKEOF
+          fi
+          sh -n ak3_template/anykernel.sh
+          tail -n 22 ak3_template/anykernel.sh
+
+      - name: zram at boot (service.d script inside the zip)
+        if: ${{ inputs.zram_boot_mb != '' }}
+        run: |
+          set -e
+          case "$ZRAM_BOOT_MB" in *[!0-9]*|"") echo "::error::zram_boot_mb must be a number in MB (got '$ZRAM_BOOT_MB')"; exit 1 ;; esac
+          [ "$ZRAM_BOOT_MB" -ge 512 ] && [ "$ZRAM_BOOT_MB" -le 6144 ] || { echo "::error::zram_boot_mb must be 512-6144"; exit 1; }
+          ALGO_IN=$(echo "${ZRAM_BOOT_ALGO:-zstd}" | tr 'A-Z' 'a-z' | tr -d ' ')
+          case "$ALGO_IN" in zstd|lz4|lzo) ;; *) echo "::error::zram_boot_algo must be zstd, lz4 or lzo (got '$ZRAM_BOOT_ALGO')"; exit 1 ;; esac
+          test -f ak3_template/anykernel.sh || { echo "::error::ak3_template/anykernel.sh not found"; exit 1; }
+          mkdir -p ak3_template/tools
+          cat > ak3_template/tools/zram.sh <<'ZRAMEOF'
+          #!/system/bin/sh
+          # T225 zram at boot (KernelSU service.d). Installed by the kernel zip.
+          # Creates zram swap after boot if the system did not. Log: /data/local/tmp/zram_fix.log
+          # ALGO: zstd | lz4 | lzo (falls back to lz4 if the kernel lacks it)   SIZE_MB: zram size
+          ALGO=zstd
+          SIZE_MB=4096
+          LOG=/data/local/tmp/zram_fix.log
+          until [ "$(getprop sys.boot_completed)" = "1" ]; do sleep 2; done
+          sleep 15
+          if ! grep -q zram0 /proc/swaps; then
+            Z=/sys/block/zram0
+            swapoff /dev/block/zram0 2>/dev/null
+            echo 1 > $Z/reset
+            echo $ALGO > $Z/comp_algorithm 2>/dev/null || { echo lz4 > $Z/comp_algorithm; ALGO=lz4; }
+            echo $(( SIZE_MB * 1024 * 1024 )) > $Z/disksize
+            mkswap /dev/block/zram0 >/dev/null 2>&1
+            swapon /dev/block/zram0
+            echo "$(date) zram set up: $ALGO ${SIZE_MB} MB" >> $LOG
+          else
+            echo "$(date) zram already active, nothing to do" >> $LOG
+          fi
+          ZRAMEOF
+          sed -i "s/^SIZE_MB=[0-9]*/SIZE_MB=${ZRAM_BOOT_MB}/; s/^ALGO=.*/ALGO=${ALGO_IN}/" ak3_template/tools/zram.sh
+          chmod 755 ak3_template/tools/zram.sh
+          sh -n ak3_template/tools/zram.sh
+          grep -n '^SIZE_MB=\|^ALGO=' ak3_template/tools/zram.sh
+          if ! grep -q "T225 zram at boot" ak3_template/anykernel.sh; then
+            echo >> ak3_template/anykernel.sh
+            cat >> ak3_template/anykernel.sh <<'AKEOF'
+          ui_print " ";
+          ui_print "=== T225 zram at boot ===";
+          mount /data 2>/dev/null;
+          if [ -d /data/adb ]; then
+            mkdir -p /data/adb/service.d 2>/dev/null;
+            cp -f "$AKHOME/tools/zram.sh" /data/adb/service.d/zram.sh 2>/dev/null;
+            if [ -s /data/adb/service.d/zram.sh ]; then
+              chmod 755 /data/adb/service.d/zram.sh 2>/dev/null;
+              restorecon /data/adb/service.d/zram.sh 2>/dev/null;
+              ui_print "Installed /data/adb/service.d/zram.sh";
+              ui_print "Log: /data/local/tmp/zram_fix.log";
+            else
+              ui_print "Copy FAILED. Install tools/zram.sh by hand";
+            fi;
+          else
+            ui_print "/data/adb not accessible, zram.sh not installed.";
+          fi;
+          ui_print "=========================";
+          AKEOF
+          fi
+          sh -n ak3_template/anykernel.sh
+          tail -n 22 ak3_template/anykernel.sh
+
+      - name: Saturation at boot (service.d script inside the zip)
+        if: ${{ inputs.saturation != '' }}
+        run: |
+          set -e
+          echo "$SATURATION" | grep -Eq '^[0-9]+(\.[0-9]+)?$' || { echo "::error::saturation must be a number like 1.30 (got '$SATURATION')"; exit 1; }
+          awk -v v="$SATURATION" 'BEGIN{exit !(v+0>=0.5 && v+0<=2.0)}' || { echo "::error::saturation must be 0.50-2.00 (got '$SATURATION')"; exit 1; }
+          test -f ak3_template/anykernel.sh || { echo "::error::ak3_template/anykernel.sh not found"; exit 1; }
+          mkdir -p ak3_template/tools
+          cat > ak3_template/tools/saturation.sh <<'SATEOF'
+          #!/system/bin/sh
+          # T225 display saturation at boot (KernelSU service.d). Installed by the kernel zip.
+          # Sets the value 3 times after boot (the ROM may reset it). Log: /data/local/tmp/sat.log
+          SAT=1.30
+          LOG=/data/local/tmp/sat.log
+          until [ "$(getprop sys.boot_completed)" = "1" ]; do sleep 2; done
+          echo "boot completed $(date), target $SAT" > $LOG
+          for D in 15 30 60; do
+            sleep $D
+            echo "before: $(getprop persist.sys.sf.color_saturation)" >> $LOG
+            setprop persist.sys.sf.color_saturation $SAT
+            service call SurfaceFlinger 1022 f $SAT >> $LOG 2>&1
+            echo "after: $(getprop persist.sys.sf.color_saturation) ($(date))" >> $LOG
+          done
+          SATEOF
+          sed -i "s/^SAT=.*/SAT=${SATURATION}/" ak3_template/tools/saturation.sh
+          chmod 755 ak3_template/tools/saturation.sh
+          sh -n ak3_template/tools/saturation.sh
+          grep -n '^SAT=' ak3_template/tools/saturation.sh
+          if ! grep -q "T225 saturation at boot" ak3_template/anykernel.sh; then
+            echo >> ak3_template/anykernel.sh
+            cat >> ak3_template/anykernel.sh <<'AKEOF'
+          ui_print " ";
+          ui_print "=== T225 saturation at boot ===";
+          mount /data 2>/dev/null;
+          if [ -d /data/adb ]; then
+            mkdir -p /data/adb/service.d 2>/dev/null;
+            cp -f "$AKHOME/tools/saturation.sh" /data/adb/service.d/saturation.sh 2>/dev/null;
+            if [ -s /data/adb/service.d/saturation.sh ]; then
+              chmod 755 /data/adb/service.d/saturation.sh 2>/dev/null;
+              restorecon /data/adb/service.d/saturation.sh 2>/dev/null;
+              ui_print "Installed /data/adb/service.d/saturation.sh";
+              ui_print "Log: /data/local/tmp/sat.log";
+            else
+              ui_print "Copy FAILED. Install tools/saturation.sh by hand";
+            fi;
+          else
+            ui_print "/data/adb not accessible, saturation.sh not installed.";
+          fi;
+          ui_print "===============================";
+          AKEOF
+          fi
+          sh -n ak3_template/anykernel.sh
+          tail -n 22 ak3_template/anykernel.sh
+
+      - name: GPU overclock (MT6765 segment 3 top OPP)
+        if: inputs.gpu_oc_mhz != ''
+        run: |
+          set -e
+          H="$WORK/src/drivers/gpu/mediatek/gpufreq/mt6765/mtk_gpufreq_core.h"
+          test -f "$H" || { echo "::error::mt6765 gpufreq header not found"; exit 1; }
+          sed -i -E "s/^(#define SEG3_GPU_DVFS_FREQ0[[:space:]]+)\(680000\)/\1(${GPU_OC_MHZ}000)/" "$H"
+          sed -i -E "s/^(#define SEG3_GPU_DVFS_VOLT0[[:space:]]+)\(80000\)/\1(${GPU_OC_VOLT})/" "$H"
+          grep -n "SEG3_GPU_DVFS_FREQ0\|SEG3_GPU_DVFS_VOLT0\|SEG3_GPU_DVFS_VSRAM0" "$H"
+          grep -q "SEG3_GPU_DVFS_FREQ0[[:space:]]*(${GPU_OC_MHZ}000)" "$H" || { echo "::error::GPU freq not patched"; exit 1; }
+          grep -q "SEG3_GPU_DVFS_VOLT0[[:space:]]*(${GPU_OC_VOLT})" "$H" || { echo "::error::GPU volt not patched"; exit 1; }
+
+      - name: Little cluster overclock (LL top OPP, C65T + C65)
+        if: inputs.little_oc_mhz != ''
+        run: |
+          set -e
+          D="$WORK/src/drivers/misc/mediatek/base/power/cpufreq_v1/src/mach/mt6765"
+          T="$D/mtk_cpufreq_opp_table.h"
+          P="$D/mtk_cpufreq_opp_pv_table.h"
+          test -f "$T" && test -f "$P" || { echo "::error::mt6765 cpufreq tables not found"; exit 1; }
+          for V in C65T C65; do
+            sed -i -E "s/^(#define CPU_DVFS_FREQ0_LL_${V}[[:space:]]+)1800000/\1${LITTLE_OC_MHZ}000/" "$T"
+            grep -q "^#define CPU_DVFS_FREQ0_LL_${V}[[:space:]]*${LITTLE_OC_MHZ}000" "$T" || { echo "::error::LL opp table $V not patched"; exit 1; }
+          done
+          for TBL in c65tTbl c65Tbl; do
+            sed -i -E "/static unsigned int ${TBL}\[/,/^};/ s/\{ 1800, 96, 1, 1 \}/{ ${LITTLE_OC_MHZ}, 96, 1, 1 }/" "$P"
+            awk -v t="static unsigned int ${TBL}[" 'index($0,t){f=1} f&&/\/\* LL \*\//{print; exit}' "$P" | grep -q "{ ${LITTLE_OC_MHZ}, 96, 1, 1 }" || { echo "::error::LL pv table $TBL not patched"; exit 1; }
+          done
+          grep -n "CPU_DVFS_FREQ0_LL_C65" "$T"
+
+      - name: Patch f_hid.c (USB HID gadget)
+        run: |
+          set -e
+          F="$WORK/src/drivers/usb/gadget/function/f_hid.c"
+          test -f "$F" || { echo "::error::f_hid.c not found"; exit 1; }
+          python3 "$GITHUB_WORKSPACE/patch_fhid.py" "$F"
+          grep -q "t225_skip_hack" "$F" || { echo "::error::f_hid.c patch did not apply"; exit 1; }
+          grep -n -B2 -A2 "t225_skip_hack" "$F"
+
+      - name: Patch BPF (map freeze)
+        run: |
+          set -e
+          python3 "$GITHUB_WORKSPACE/patch_bpf.py" "$WORK/src"
+          grep -q "BPF_MAP_FREEZE" "$WORK/src/kernel/bpf/syscall.c" || { echo "::error::BPF patch did not apply"; exit 1; }
+
+      # Same values as the edits in the 4.19.200b tarball (C65 / FY tables + EEM max).
+      - name: Big cluster overclock (2501 MHz)
+        if: inputs.big_oc == 'true'
+        run: |
+          set -e
+          P="$WORK/src/drivers/misc/mediatek/base/power"
+          python3 - "$P" <<'PY'
+          import re, sys
+          d = sys.argv[1] + "/cpufreq_v1/src/mach/mt6765/"
+          def sub(path, old, new, count):
+              s = open(path).read()
+              s, n = re.subn(old, new, s)
+              assert n == count, f"{path}: '{old}' found {n}x, expected {count}"
+              open(path, "w").write(s)
+          t = d + "mtk_cpufreq_opp_table.h"
+          for name, old, new in [("FREQ0_L_FY",2351,2501), ("FREQ0_LL_FY",1701,1901), ("FREQ0_L_C65",2301,2501),
+                                 ("FREQ1_L_C65",2215,2383), ("FREQ2_L_C65",2139,2280)]:
+              sub(t, rf"(#define CPU_DVFS_{name}\s+){old}000", rf"\g<1>{new}000", 1)
+          pv = d + "mtk_cpufreq_opp_pv_table.h"
+          s = open(pv).read()
+          def table(s, name, pairs):
+              m = re.search(rf"static unsigned int {name}\[.*?\n\}};", s, re.S)
+              assert m, name + " not found"
+              b = m.group(0)
+              for old, new in pairs:
+                  assert old in b, f"{name}: {old} not found"
+                  b = b.replace(old, new, 1)
+              return s[:m.start()] + b + s[m.end():]
+          s = table(s, "fyTbl", [("{ 2351, 96,", "{ 2501, 96,"), ("{ 1701, 96,", "{ 1901, 96,")])
+          s = table(s, "c65Tbl", [("{ 2301, 96,", "{ 2501, 96,"), ("{ 2215, 88,", "{ 2383, 88,"), ("{ 2139, 81,", "{ 2280, 81,")])
+          open(pv, "w").write(s)
+          e = sys.argv[1] + "/eem_v2/mt6765/mtk_eem_internal.c"
+          sub(e, r"(\.max_freq_khz\s*=\s*)2301000", r"\g<1>2501000", 2)
+          print("big cluster OC applied")
+          PY
+
+      - name: Extra features
+        run: bash scripts/04_extra_features.sh "$WORK/src" "$FEATURES"
+
+      - name: Build kernel
+        run: |
+          set -e
+          export PATH="$HOME/tc/bin:$PATH"
+          cd "$WORK/src"
+          bash scripts/build-kernel.sh gta7lite
+          bash "$GITHUB_WORKSPACE/scripts/04_extra_features.sh" verify "$WORK/src" "$FEATURES"
+          # Wi-Fi/BT must be built in: the stock vendor .ko files do not match this kernel
+          grep -q '^CONFIG_MTK_COMBO_WIFI=y' out/.config
+          grep -q wlanProbe out/System.map
+
+      - name: Package flashable zip
+        run: |
+          set -e
+          cp "$WORK/src/out/arch/arm64/boot/Image.gz" ak3_template/Image.gz
+          ZIP="T225_325_BakaSU_SUSFS_${GITHUB_RUN_NUMBER}.zip"
+          (cd ak3_template && zip -qr -9 "../$ZIP" . -x '.*')
+          echo "ZIP=$ZIP" >> "$GITHUB_ENV"
+
+      - name: Publish Release
+        run: |
+          gh release create "b325-$GITHUB_RUN_NUMBER" "$ZIP" --title "T225 4.19.325 build #$GITHUB_RUN_NUMBER" --notes "Test build. Keep the 4.19.200b zip for TWRP."
+
+      - name: Send zip to Telegram
+        if: inputs.send_telegram == 'true'
+        continue-on-error: true
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+        run: |
+          curl -sS --fail -F chat_id="$TG_CHAT_ID" -F document=@"$ZIP" -F caption="T225 4.19.325 build #$GITHUB_RUN_NUMBER" "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendDocument" >/dev/null
+
+      - name: Keep build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: _work/src/build.log
