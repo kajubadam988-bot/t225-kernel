@@ -151,7 +151,7 @@ jobs:
           (cd "$WORK/src" && bash scripts/fetch-external.sh)
           curl -fsSL --retry 3 https://github.com/ZyCromerZ/Clang/releases/download/16.0.6-20260807-release/Clang-16.0.6-20260807.tar.gz | tar xz -C "$WORK/toolchain_611"
           "$WORK/toolchain_611/bin/ld.lld" --version >/dev/null 2>&1 || ln -sf /usr/bin/ld.lld "$WORK/toolchain_611/bin/ld.lld"
-          { echo "KSU_REF=BakaSU"; echo "SRC_ASSET=kernel_src_4.19.325m.tar.gz"; echo "TOOLCHAIN=zyc"; } >> "$GITHUB_ENV"
+          { echo "KSU_REF=BakaSU"; echo "SRC_ASSET=RanggaWbp $SRC_REF"; echo "TOOLCHAIN=zyc"; } >> "$GITHUB_ENV"
 
       # I/O scheduler: patches the boot script in the zip, and adds a 'bfq' feature to
       # 04_extra_features.sh (BFQ is not enabled in the stock T225 defconfig). Kyber is already built in.
@@ -1839,6 +1839,23 @@ jobs:
           sed -i 's/const char \*type = "Inline";/const char *type = "Manual";/' "$F"
           grep -q 'const char \*type = "Manual";' "$F"
           grep -n 'const char \*type' "$F"
+
+      # Kernel name = 4.19.325 + the repository variable KERNEL_NAME (Settings > Secrets and variables > Actions > Variables)
+      - name: Kernel name (4.19.325)
+        if: inputs.kernel_base == '4.19.325'
+        env:
+          KERNEL_NAME: ${{ vars.KERNEL_NAME || '-28847731-abT225XXSBEYE4' }}
+        run: |
+          set -e
+          cd "$WORK/src"
+          case "$KERNEL_NAME" in *[!A-Za-z0-9._+-]*) echo "KERNEL_NAME: only letters, digits . _ + - (no spaces)"; exit 1;; esac
+          [ ${#KERNEL_NAME} -le 50 ] || { echo "KERNEL_NAME: max 50 characters"; exit 1; }
+          rm -f localversion*          # drops -cip137 and -rt51
+          touch .scmversion            # drops the -g<commit> part and the trailing +
+          D=arch/arm64/configs/gta7lite_defconfig
+          sed -i '/^CONFIG_LOCALVERSION[=_]/d; /^# CONFIG_LOCALVERSION_AUTO/d' "$D"
+          printf 'CONFIG_LOCALVERSION="%s"\n# CONFIG_LOCALVERSION_AUTO is not set\n' "$KERNEL_NAME" >> "$D"
+          echo "Kernel name: 4.19.325$KERNEL_NAME"
 
       - name: Build kernel (4.19.325)
         if: inputs.kernel_base == '4.19.325'
