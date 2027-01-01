@@ -151,7 +151,7 @@ jobs:
           (cd "$WORK/src" && bash scripts/fetch-external.sh)
           curl -fsSL --retry 3 https://github.com/ZyCromerZ/Clang/releases/download/16.0.6-20260807-release/Clang-16.0.6-20260807.tar.gz | tar xz -C "$WORK/toolchain_611"
           "$WORK/toolchain_611/bin/ld.lld" --version >/dev/null 2>&1 || ln -sf /usr/bin/ld.lld "$WORK/toolchain_611/bin/ld.lld"
-          { echo "KSU_REF=BakaSU"; echo "SRC_ASSET=RanggaWbp $SRC_REF"; echo "TOOLCHAIN=zyc"; } >> "$GITHUB_ENV"
+          { echo "KSU_REF=BakaSU"; echo "SRC_ASSET=kernel_src_4.19.325m.tar.gz"; echo "TOOLCHAIN=zyc"; } >> "$GITHUB_ENV"
 
       # I/O scheduler: patches the boot script in the zip, and adds a 'bfq' feature to
       # 04_extra_features.sh (BFQ is not enabled in the stock T225 defconfig). Kyber is already built in.
