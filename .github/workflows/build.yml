@@ -1,8 +1,13 @@
-name: Build T225 KernelSU-Next kernel
+name: Build T225 kernel
 
 on:
   workflow_dispatch:
     inputs:
+      kernel_base:
+        description: "4.19.325 = CIP + BakaSU + SUSFS (RanggaWbp source; ignores src_asset, ksu_ref, toolchain; adds 2501 MHz big OC) | 4.19.200b = old KernelSU-Next build"
+        type: choice
+        options: ["4.19.325", "4.19.200b"]
+        default: "4.19.325"
       src_asset:
         description: "Source tarball in Release src-v1"
         required: false
@@ -121,10 +126,32 @@ jobs:
         run: echo "BUILD_START=$(date +%s)" >> "$GITHUB_ENV"
 
       - name: Download kernel source and build files (Release src-v1)
+        if: inputs.kernel_base == '4.19.200b'
         run: |
           gh release download src-v1 -R "$GITHUB_REPOSITORY" -p "${SRC_ASSET:-kernel_src.tar.gz}" -p T225_GitHub_Repo_Files.zip
           [ "${SRC_ASSET:-kernel_src.tar.gz}" = kernel_src.tar.gz ] || mv -f "$SRC_ASSET" kernel_src.tar.gz
           unzip -oq T225_GitHub_Repo_Files.zip -x '.github/*'
+
+      # ---------- 4.19.325 source (already has BakaSU, SUSFS; Wi-Fi/BT drivers built in) ----------
+      - name: Setup 4.19.325 (source, build files, clang 16)
+        if: inputs.kernel_base == '4.19.325'
+        env:
+          SRC_REF: BakaSU-SUSFS-2205524-20261228
+        run: |
+          set -e
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev zip cpio rsync lld
+          gh release download src-v1 -R "$GITHUB_REPOSITORY" -p T225_GitHub_Repo_Files.zip
+          unzip -oq T225_GitHub_Repo_Files.zip -x '.github/*'
+          # keep the tablet's own DTB, like the upstream zip does
+          rm -f ak3_template/dtb
+          sed -i 's/^kernel.string=.*/kernel.string=T225 4.19.325 CIP BakaSU SUSFS OC/' ak3_template/anykernel.sh
+          mkdir -p "$WORK/toolchain_611"
+          git clone -q --depth 1 --branch "$SRC_REF" https://github.com/RanggaWbp/android_kernel_samsung_ot8 "$WORK/src"
+          (cd "$WORK/src" && bash scripts/fetch-external.sh)
+          curl -fsSL --retry 3 https://github.com/ZyCromerZ/Clang/releases/download/16.0.6-20260807-release/Clang-16.0.6-20260807.tar.gz | tar xz -C "$WORK/toolchain_611"
+          "$WORK/toolchain_611/bin/ld.lld" --version >/dev/null 2>&1 || ln -sf /usr/bin/ld.lld "$WORK/toolchain_611/bin/ld.lld"
+          { echo "KSU_REF=BakaSU"; echo "SRC_ASSET=RanggaWbp $SRC_REF"; echo "TOOLCHAIN=zyc"; } >> "$GITHUB_ENV"
 
       # I/O scheduler: patches the boot script in the zip, and adds a 'bfq' feature to
       # 04_extra_features.sh (BFQ is not enabled in the stock T225 defconfig). Kyber is already built in.
@@ -560,7 +587,7 @@ jobs:
       # 02_build.sh picks it up unchanged. Extra -Wno flags are added because a new clang is
       # much stricter than clang 11 on this old 4.19 vendor code. Default (crdroid11) is untouched.
       - name: Install experimental toolchain (neutron | zyc | slim | llvm)
-        if: inputs.toolchain != 'crdroid11'
+        if: inputs.kernel_base == '4.19.200b' && (inputs.toolchain != 'crdroid11')
         run: |
           URL="$LLVM_URL"
           if [ -z "$URL" ]; then
@@ -692,7 +719,7 @@ jobs:
       # stable tag). Result is written back into KSU_REF as "<ref>@<commit>", so 01_setup.sh is unchanged.
       # Any problem -> warning and plain branch HEAD (same as writing the ref without "@").
       - name: Auto-pick KernelSU-Next driver commit (match Manager UAPI)
-        if: endsWith(inputs.ksu_ref, '@auto')
+        if: inputs.kernel_base == '4.19.200b' && (endsWith(inputs.ksu_ref, '@auto'))
         run: |
           BASE="${KSU_REF%@auto}"
           case "$BASE" in
@@ -738,6 +765,7 @@ jobs:
           fi
 
       - name: Setup (deps, toolchain, source, KernelSU-Next)
+        if: inputs.kernel_base == '4.19.200b'
         run: bash scripts/01_setup.sh "$KSU_REF"
 
       # NoMount v2.4.0: replace the old driver (20) that susfs_t225.patch puts in fs/nomount with the upstream one.
@@ -1755,10 +1783,74 @@ jobs:
           EOF
 
       - name: Build kernel
+        if: inputs.kernel_base == '4.19.200b'
         run: |
           bash scripts/02_build.sh
           tail -n 3 "$WORK/build.log"
           grep -q 'BUILD_EXIT=0' "$WORK/build.log"
+
+      # Same values as the edits in the 4.19.200b tarball (C65 / FY tables + EEM max).
+      - name: Big cluster overclock (2501 MHz)
+        if: inputs.kernel_base == '4.19.325'
+        run: |
+          set -e
+          P="$WORK/src/drivers/misc/mediatek/base/power"
+          python3 - "$P" <<'PY'
+          import re, sys
+          d = sys.argv[1] + "/cpufreq_v1/src/mach/mt6765/"
+          def sub(path, old, new, count):
+              s = open(path).read()
+              s, n = re.subn(old, new, s)
+              assert n == count, f"{path}: '{old}' found {n}x, expected {count}"
+              open(path, "w").write(s)
+          t = d + "mtk_cpufreq_opp_table.h"
+          for name, old, new in [("FREQ0_L_FY",2351,2501), ("FREQ0_LL_FY",1701,1901), ("FREQ0_L_C65",2301,2501),
+                                 ("FREQ1_L_C65",2215,2383), ("FREQ2_L_C65",2139,2280)]:
+              sub(t, rf"(#define CPU_DVFS_{name}\s+){old}000", rf"\g<1>{new}000", 1)
+          pv = d + "mtk_cpufreq_opp_pv_table.h"
+          s = open(pv).read()
+          def table(s, name, pairs):
+              m = re.search(rf"static unsigned int {name}\[.*?\n\}};", s, re.S)
+              assert m, name + " not found"
+              b = m.group(0)
+              for old, new in pairs:
+                  assert old in b, f"{name}: {old} not found"
+                  b = b.replace(old, new, 1)
+              return s[:m.start()] + b + s[m.end():]
+          s = table(s, "fyTbl", [("{ 2351, 96,", "{ 2501, 96,"), ("{ 1701, 96,", "{ 1901, 96,")])
+          s = table(s, "c65Tbl", [("{ 2301, 96,", "{ 2501, 96,"), ("{ 2215, 88,", "{ 2383, 88,"), ("{ 2139, 81,", "{ 2280, 81,")])
+          open(pv, "w").write(s)
+          e = sys.argv[1] + "/eem_v2/mt6765/mtk_eem_internal.c"
+          sub(e, r"(\.max_freq_khz\s*=\s*)2301000", r"\g<1>2501000", 2)
+          print("big cluster OC applied")
+          PY
+
+      - name: Extra features (4.19.325)
+        if: inputs.kernel_base == '4.19.325'
+        run: bash scripts/04_extra_features.sh "$WORK/src" "$FEATURES"
+
+      # Label only: BakaSU calls its source-patched SUSFS hooks "Inline". Real "Manual" mode would switch SUSFS off,
+      # so only the name shown in the manager is changed. The hooks themselves are the same.
+      - name: Hook type label (4.19.325)
+        if: inputs.kernel_base == '4.19.325'
+        run: |
+          set -e
+          F="$WORK/src/BakaSU/kernel/supercall/dispatch.c"
+          sed -i 's/const char \*type = "Inline";/const char *type = "Manual";/' "$F"
+          grep -q 'const char \*type = "Manual";' "$F"
+          grep -n 'const char \*type' "$F"
+
+      - name: Build kernel (4.19.325)
+        if: inputs.kernel_base == '4.19.325'
+        run: |
+          set -e
+          export PATH="$WORK/toolchain_611/bin:$PATH"
+          cd "$WORK/src"
+          bash scripts/build-kernel.sh gta7lite
+          cp build.log "$WORK/build.log"
+          # Wi-Fi/BT must be built in: the stock vendor .ko files do not match this kernel
+          grep -q '^CONFIG_MTK_COMBO_WIFI=y' out/.config
+          grep -q wlanProbe out/System.map
 
       # zram LZ4 dictionary: the new backend must really be part of the kernel (needs CONFIG_CRYPTO_LZ4=y).
       - name: Check zram LZ4 dictionary backend was built
@@ -1775,6 +1867,7 @@ jobs:
       # __kcrctab entry each). Some toolchains/options produce 16-byte entries -> the zip would be
       # unusable, so we stop here with a clear message and the .config lines that decide it.
       - name: Check export-table format (needed for the WiFi/BT CRC patch)
+        if: inputs.kernel_base == '4.19.200b'
         run: |
           cd "$WORK/src"
           echo "compiler: $(grep -m1 LINUX_COMPILER out/include/generated/compile.h || true)"
@@ -1804,6 +1897,7 @@ jobs:
           PY
 
       - name: Show KernelSU-Next driver version
+        if: inputs.kernel_base == '4.19.200b'
         run: |
           cd "$WORK/src/KernelSU"
           echo "Driver branch/ref: $KSU_REF  commit: $(git rev-parse --short HEAD)  describe: $(git describe --tags 2>/dev/null)"
@@ -1819,6 +1913,7 @@ jobs:
         run: grep -n "error:\|Error " "$WORK/build.log" | head -40 || true
 
       - name: Package flashable zip
+        if: inputs.kernel_base == '4.19.200b'
         run: |
           APK=""
           if [ "$BUNDLE_APK" = "true" ] && [ -f _apk/manager.apk ]; then
@@ -1834,9 +1929,20 @@ jobs:
           done
           ls -l "$OUTDIR"
 
+      - name: Package flashable zip (4.19.325)
+        if: inputs.kernel_base == '4.19.325'
+        run: |
+          set -e
+          mkdir -p "$OUTDIR"
+          cp "$WORK/src/out/arch/arm64/boot/Image.gz" ak3_template/Image.gz
+          if [ "$BUNDLE_APK" = "true" ] && [ -f _apk/manager.apk ]; then cp _apk/manager.apk ak3_template/tools/KernelSU-Next_Manager.apk; fi
+          (cd ak3_template && zip -qr -9 "$OUTDIR/zyc_${GITHUB_RUN_NUMBER}_T225_4.19.325_BakaSU_susfs_OC_SpeakerBoost.zip" . -x '.*')
+          ls -l "$OUTDIR"
+
       # Wi-Fi/BT safety net: every symbol the prebuilt vendor modules (*.ko in Release src-v1) import must
       # be exported by this kernel with the same CRC. Runs on the CRC-patched vmlinux, before anything is published.
       - name: Check vendor Wi-Fi/BT modules resolve against this kernel
+        if: inputs.kernel_base == '4.19.200b'
         run: |
           mkdir -p _ko
           gh release download src-v1 -R "$GITHUB_REPOSITORY" -p '*.ko' -D _ko --clobber || true
@@ -1930,13 +2036,14 @@ jobs:
           CC=$(echo "$CCFULL" | grep -oE '([A-Za-z]+ )?clang version [0-9][^ ]*' | head -1)
           [ -n "$CC" ] || CC="$CCFULL"
           KVER=$(sed -n 's/^#define UTS_RELEASE "\(.*\)"/\1/p' "$SRC/out/include/generated/utsrelease.h" 2>/dev/null | head -1)
-          KSUC=$(git -C "$SRC/KernelSU" rev-parse --short HEAD 2>/dev/null || echo "?")
+          KSUDIR="$SRC/KernelSU"; [ -d "$KSUDIR" ] || KSUDIR="$SRC/BakaSU"
+          KSUC=$(git -C "$KSUDIR" rev-parse --short HEAD 2>/dev/null || echo "?")
           KSUV="${KSU_VERSION_TAG_OVERRIDE:-?} (${KSU_VERSION_OVERRIDE:-?})"
           SECS=$(( $(date +%s) - ${BUILD_START:-$(date +%s)} ))
           DUR="$(( SECS / 60 ))m $(( SECS % 60 ))s"
           CAPTION=$(printf '%s\n' \
             "✅ T225 build #${{ github.run_number }} OK" \
-            "KernelSU-Next: $KSU_REF" \
+            "Root: $KSU_REF" \
             "Tarball: ${SRC_ASSET:-?}" \
             "Driver: $KSUV @ $KSUC" \
             "Compiler: $CC" \
