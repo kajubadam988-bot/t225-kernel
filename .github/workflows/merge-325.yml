@@ -1,0 +1,81 @@
+name: Merge upstream 4.19.325 into my 200b source
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  merge:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Merge and upload kernel_src_4.19.325m.tar.gz
+        run: |
+          set -e
+          gh release download src-v1 -R "$GITHUB_REPOSITORY" -p kernel_src_4.19.200b_nouc.tar.gz
+          git init -q m
+          cd m
+          git config user.email actions@github.com
+          git config user.name actions
+          git config gc.auto 0
+          git fetch -q --depth 1 https://github.com/gregkh/linux refs/tags/v4.19.200:refs/tags/v4.19.200 refs/tags/v4.19.325:refs/tags/v4.19.325
+          git checkout -q -b mine v4.19.200
+          git rm -rqf .
+          tar -xzf ../kernel_src_4.19.200b_nouc.tar.gz
+          git add -Af .
+          git commit -qm "t225 200b"
+          cat > ../merge325.py <<'PY'
+          import subprocess as sp, tempfile, os
+          BASE, MINE, UP = "v4.19.200", "mine", "v4.19.325"
+          # files that stay exactly as in my tree (newer upstream SPI code killed the touchscreen before)
+          KEEP = ["drivers/spi/spi.c", "drivers/spi/spi-mt65xx.c"]
+          def git(*a, **k): return sp.run(["git", *a], capture_output=True, **k)
+          def entry(rev, p):
+              o = git("ls-tree", rev, "--", p).stdout.decode().split()
+              return (o[0], o[2]) if o else None
+          r = git("-c", "merge.renames=false", "merge-tree", "--write-tree", "--name-only",
+                  "--merge-base=" + BASE, MINE, UP)
+          assert r.returncode in (0, 1), r.stderr
+          lines = r.stdout.decode().split("\n")
+          tree, conflicts = lines[0], []
+          for l in lines[1:]:
+              if not l: break
+              conflicts.append(l)
+          assert git("read-tree", tree).returncode == 0
+          def put(p, mode, sha):
+              assert git("update-index", "--add", "--cacheinfo", f"{mode},{sha},{p}").returncode == 0, p
+          report = []
+          for p in conflicts:
+              b, m, u = entry(BASE, p), entry(MINE, p), entry(UP, p)
+              if m is None:
+                  git("update-index", "--force-remove", p); report.append("deleted (as mine)  " + p); continue
+              if u is None:
+                  put(p, *m); report.append("kept mine          " + p); continue
+              with tempfile.TemporaryDirectory() as d:
+                  f = []
+                  for n, e in (("m", m), ("b", b), ("u", u)):
+                      f.append(os.path.join(d, n))
+                      open(f[-1], "wb").write(git("cat-file", "blob", e[1]).stdout if e else b"")
+                  out = git("merge-file", "-p", "--ours", *f)
+                  assert out.returncode == 0, p
+                  sha = git("hash-object", "-w", "--stdin", input=out.stdout).stdout.decode().strip()
+                  put(p, m[0], sha); report.append("merged, mine wins  " + p)
+          for p in KEEP:
+              put(p, *entry(MINE, p))
+          final = git("write-tree").stdout.decode().strip()
+          open("../merge_report.txt", "w").write("\n".join(report) + "\n")
+          print(len(conflicts), "conflicted files")
+          with open("../kernel_src_4.19.325m.tar.gz", "wb") as o:
+              a = sp.Popen(["git", "archive", "--format=tar", final], stdout=sp.PIPE)
+              sp.run(["gzip", "-6", "-n"], stdin=a.stdout, stdout=o, check=True)
+              assert a.wait() == 0
+          assert "SUBLEVEL = 325" in git("show", final + ":Makefile").stdout.decode()
+          PY
+          python3 ../merge325.py
+          cd ..
+          cat merge_report.txt
+          gh release upload src-v1 kernel_src_4.19.325m.tar.gz merge_report.txt -R "$GITHUB_REPOSITORY" --clobber
