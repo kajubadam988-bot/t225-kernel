@@ -132,6 +132,22 @@ jobs:
           [ "${SRC_ASSET:-kernel_src.tar.gz}" = kernel_src.tar.gz ] || mv -f "$SRC_ASSET" kernel_src.tar.gz
           unzip -oq T225_GitHub_Repo_Files.zip -x '.github/*'
 
+      # The 325m tarball is a broken merge. Rebuild it from the working RanggaWbp tree,
+      # with BakaSU/SUSFS/NoMount/BBG removed and the KernelSU-Next hookups added.
+      - name: Clean 4.19.325 source (replaces 325m tarball)
+        if: inputs.kernel_base == '4.19.200b' && contains(inputs.src_asset, '325')
+        run: |
+          set -e
+          git clone -q --depth 1 --branch BakaSU-SUSFS-2205524-20261228 https://github.com/RanggaWbp/android_kernel_samsung_ot8 /tmp/s325
+          git -C /tmp/s325 apply --whitespace=nowarn "$GITHUB_WORKSPACE/t225_325_clean.patch"
+          tar -C /tmp/s325 --exclude=.git --exclude=.github -czf "$GITHUB_WORKSPACE/kernel_src.tar.gz" .
+          cp susfs_t225_325.patch susfs/susfs_t225.patch
+          # only Image.gz is needed (dtb/drvgen needs python2, which the runner lacks)
+          sed -i 's/make O=out -j$JOBS KCFLAGS=-w/make O=out -j$JOBS KCFLAGS=-w Image.gz/' scripts/02_build.sh
+          grep -q 'KCFLAGS=-w Image.gz' scripts/02_build.sh
+          # Wi-Fi/BT are built in here, so the stock-module CRC override must not run
+          sed -i '/apply_crc_overrides.py/d' scripts/03_package.sh
+
       # ---------- 4.19.325 source (already has BakaSU, SUSFS; Wi-Fi/BT drivers built in) ----------
       - name: Setup 4.19.325 (source, build files, clang 16)
         if: inputs.kernel_base == '4.19.325'
@@ -763,11 +779,6 @@ jobs:
             echo "::warning::Auto-pick failed; driver = newest commit of the branch (Manager/driver UAPI may differ)"
             echo "KSU_REF=$BASE" >> "$GITHUB_ENV"
           fi
-
-      # 4.19.325 source changed fs/notify/fdinfo.c, so use the adapted SUSFS patch
-      - name: SUSFS patch for 4.19.325 source
-        if: inputs.kernel_base == '4.19.200b' && contains(inputs.src_asset, '325')
-        run: cp susfs_t225_325.patch susfs/susfs_t225.patch
 
       - name: Setup (deps, toolchain, source, KernelSU-Next)
         if: inputs.kernel_base == '4.19.200b'
@@ -1787,16 +1798,9 @@ jobs:
           print('patched', p)
           EOF
 
-      - name: Build kernel
-        if: inputs.kernel_base == '4.19.200b'
-        run: |
-          bash scripts/02_build.sh
-          tail -n 3 "$WORK/build.log"
-          grep -q 'BUILD_EXIT=0' "$WORK/build.log"
-
       # Same values as the edits in the 4.19.200b tarball (C65 / FY tables + EEM max).
       - name: Big cluster overclock (2501 MHz)
-        if: inputs.kernel_base == '4.19.325'
+        if: inputs.kernel_base == '4.19.325' || contains(inputs.src_asset, '325')
         run: |
           set -e
           P="$WORK/src/drivers/misc/mediatek/base/power"
@@ -1829,6 +1833,13 @@ jobs:
           sub(e, r"(\.max_freq_khz\s*=\s*)2301000", r"\g<1>2501000", 2)
           print("big cluster OC applied")
           PY
+
+      - name: Build kernel
+        if: inputs.kernel_base == '4.19.200b'
+        run: |
+          bash scripts/02_build.sh
+          tail -n 3 "$WORK/build.log"
+          grep -q 'BUILD_EXIT=0' "$WORK/build.log"
 
       - name: Extra features (4.19.325)
         if: inputs.kernel_base == '4.19.325'
@@ -1889,7 +1900,7 @@ jobs:
       # __kcrctab entry each). Some toolchains/options produce 16-byte entries -> the zip would be
       # unusable, so we stop here with a clear message and the .config lines that decide it.
       - name: Check export-table format (needed for the WiFi/BT CRC patch)
-        if: inputs.kernel_base == '4.19.200b'
+        if: inputs.kernel_base == '4.19.200b' && !contains(inputs.src_asset, '325')
         run: |
           cd "$WORK/src"
           echo "compiler: $(grep -m1 LINUX_COMPILER out/include/generated/compile.h || true)"
@@ -1964,7 +1975,7 @@ jobs:
       # Wi-Fi/BT safety net: every symbol the prebuilt vendor modules (*.ko in Release src-v1) import must
       # be exported by this kernel with the same CRC. Runs on the CRC-patched vmlinux, before anything is published.
       - name: Check vendor Wi-Fi/BT modules resolve against this kernel
-        if: inputs.kernel_base == '4.19.200b'
+        if: inputs.kernel_base == '4.19.200b' && !contains(inputs.src_asset, '325')
         run: |
           mkdir -p _ko
           gh release download src-v1 -R "$GITHUB_REPOSITORY" -p '*.ko' -D _ko --clobber || true
