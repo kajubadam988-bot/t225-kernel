@@ -138,9 +138,6 @@ jobs:
         if: inputs.kernel_base == '4.19.200b' && contains(inputs.src_asset, '325')
         run: |
           set -e
-          git clone -q --depth 1 --branch BakaSU-SUSFS-2205524-20261228 https://github.com/RanggaWbp/android_kernel_samsung_ot8 /tmp/s325
-          git -C /tmp/s325 apply --whitespace=nowarn "$GITHUB_WORKSPACE/t225_325_clean.patch"
-          tar -C /tmp/s325 --exclude=.git --exclude=.github -czf "$GITHUB_WORKSPACE/kernel_src.tar.gz" .
           cp susfs_t225_325.patch susfs/susfs_t225.patch
           # only Image.gz is needed (dtb/drvgen needs python2, which the runner lacks)
           sed -i 's/make O=out -j$JOBS KCFLAGS=-w/make O=out -j$JOBS KCFLAGS=-w Image.gz/' scripts/02_build.sh
