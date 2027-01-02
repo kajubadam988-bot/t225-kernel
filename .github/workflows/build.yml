@@ -616,6 +616,7 @@ jobs:
               zyc)
                 # ZYC_VERSION (default 14.0.6) picks the newest release of that version line
                 # (tag <ver>-<date>-release). ZYC_VERSION=latest = highest version line, newest date.
+                ZYC_VERSION=$(echo "$ZYC_VERSION" | tr 'A-Z' 'a-z' | tr -d ' ')
                 if [ "$ZYC_VERSION" != "latest" ] && [ -n "$ZYC_VERSION" ]; then
                   URL=$(gh api --paginate "repos/ZyCromerZ/Clang/releases?per_page=100" \
                     --jq '.[] | select(.tag_name | startswith("'"$ZYC_VERSION"'-")) | .assets[] | select(.name | test("\\.tar\\.(gz|xz|zst)$")) | .browser_download_url' | head -n 1 || true)
@@ -785,13 +786,46 @@ jobs:
         if: inputs.kernel_base == '4.19.200b'
         run: bash scripts/01_setup.sh "$KSU_REF"
 
+      # SUSFS 2.4.0 on top of the 2.3.0 KernelSU-Next port (325 source). Needs susfs_240.patch in the repo root.
+      - name: Upgrade SUSFS to 2.4.0
+        if: inputs.kernel_base == '4.19.200b' && contains(inputs.src_asset, '325')
+        run: |
+          set -e
+          test -f susfs_240.patch || { echo "::error::susfs_240.patch is not in the repo"; exit 1; }
+          cd "$WORK/src"
+          patch -p1 --no-backup-if-mismatch < "$GITHUB_WORKSPACE/susfs_240.patch"
+          python3 - <<'PY'
+          # SUSFS 2.4.0 additions to the KernelSU-Next driver (run inside the kernel source)
+          def sub(f, old, new):
+              s = open(f).read()
+              assert s.count(old) == 1, f"{f}: anchor found {s.count(old)}x: {old!r}"
+              open(f, "w").write(s.replace(old, new))
+          K = "KernelSU/kernel/"
+          sub(K + "Kconfig", "config KSU_SUSFS_SUS_MAP\n",
+              'config KSU_SUSFS_PRIORITY_UID_FILTER\n    bool "Priority uid filter for getpriority/setpriority"\n    depends on KSU_SUSFS\n    default y\n\nconfig KSU_SUSFS_SUS_MAP\n')
+          sub(K + "supercall/supercall.c", "        if (cmd == CMD_SUSFS_SHOW_VERSION) {\n",
+              "#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n        if (cmd == CMD_SUSFS_SET_SUS_PATH_UID_FILTER) {\n            susfs_set_sus_path_uid_filter(arg);\n            return 0;\n        }\n#endif\n"
+              "#ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER\n        if (cmd == CMD_SUSFS_SET_PRIORITY_UID_FILTER) {\n            susfs_set_priority_uid_filter(arg);\n            return 0;\n        }\n#endif\n"
+              "        if (cmd == CMD_SUSFS_SHOW_VERSION) {\n")
+          f = K + "manager/throne_tracker.c"
+          sub(f, "void track_throne(bool prune_only)\n",
+              "#ifdef CONFIG_KSU_SUSFS\n#include <linux/susfs.h>\n#endif\n\nvoid track_throne(bool prune_only)\n")
+          sub(f, "out_revert_cred:\n\trevert_creds(old_cred);\n",
+              "out_revert_cred:\n\trevert_creds(old_cred);\n#ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER\n\tsusfs_parse_priority_app_strings();\n#endif\n#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n\tsusfs_parse_sus_path_app_strings();\n#endif\n")
+          print("SUSFS 2.4.0 driver additions applied")
+          PY
+          grep -q 'SUSFS_VERSION "v2.4.0"' include/linux/susfs.h
+
       # NoMount v2.4.0: replace the old driver (20) that susfs_t225.patch puts in fs/nomount with the upstream one.
       # The NoMount KernelSU module on the tablet must be v2.4.x to match.
       - name: Update NoMount driver to v2.4.0
         run: |
           set -e
           D="$WORK/src/fs/nomount"
-          if [ ! -f "$D/nomount.c" ]; then echo "no NoMount in this variant, skipped"; exit 0; fi
+          if [ ! -f "$D/nomount.c" ]; then
+            case "$SRC_ASSET" in *325*) echo "::error::NoMount is missing from the 325 source"; exit 1 ;; esac
+            echo "no NoMount in this variant, skipped"; exit 0
+          fi
           rm -rf _nomount
           git clone -q --branch v2.4.0 https://github.com/maxsteeel/nomount _nomount
           chmod -R u+w "$D"
@@ -1835,6 +1869,24 @@ jobs:
           print("big cluster OC applied")
           PY
 
+      # Kernel name = 4.19.325 + the repository variable KERNEL_NAME (Settings > Secrets and variables > Actions > Variables)
+      - name: Kernel name (4.19.325)
+        if: inputs.kernel_base == '4.19.325' || contains(inputs.src_asset, '325')
+        env:
+          KERNEL_NAME: ${{ vars.KERNEL_NAME || '-28847731-abT225XXSBEYE4' }}
+        run: |
+          set -e
+          cd "$WORK/src"
+          case "$KERNEL_NAME" in *[!A-Za-z0-9._+-]*) echo "KERNEL_NAME: only letters, digits . _ + - (no spaces)"; exit 1;; esac
+          [ ${#KERNEL_NAME} -le 50 ] || { echo "KERNEL_NAME: max 50 characters"; exit 1; }
+          rm -f localversion*          # drops -cip137 and -rt51
+          touch .scmversion            # drops the -g<commit> part and the trailing +
+          D=arch/arm64/configs/gta7lite_defconfig
+          sed -i '/^CONFIG_LOCALVERSION[=_]/d; /^# CONFIG_LOCALVERSION_AUTO/d' "$D"
+          printf 'CONFIG_LOCALVERSION="%s"\n# CONFIG_LOCALVERSION_AUTO is not set\n' "$KERNEL_NAME" >> "$D"
+          echo "Kernel name: 4.19.325$KERNEL_NAME"
+          rm -f "$WORK/src/out/.config"
+
       - name: Build kernel
         if: inputs.kernel_base == '4.19.200b'
         run: |
@@ -1856,23 +1908,6 @@ jobs:
           sed -i 's/const char \*type = "Inline";/const char *type = "Manual";/' "$F"
           grep -q 'const char \*type = "Manual";' "$F"
           grep -n 'const char \*type' "$F"
-
-      # Kernel name = 4.19.325 + the repository variable KERNEL_NAME (Settings > Secrets and variables > Actions > Variables)
-      - name: Kernel name (4.19.325)
-        if: inputs.kernel_base == '4.19.325'
-        env:
-          KERNEL_NAME: ${{ vars.KERNEL_NAME || '-28847731-abT225XXSBEYE4' }}
-        run: |
-          set -e
-          cd "$WORK/src"
-          case "$KERNEL_NAME" in *[!A-Za-z0-9._+-]*) echo "KERNEL_NAME: only letters, digits . _ + - (no spaces)"; exit 1;; esac
-          [ ${#KERNEL_NAME} -le 50 ] || { echo "KERNEL_NAME: max 50 characters"; exit 1; }
-          rm -f localversion*          # drops -cip137 and -rt51
-          touch .scmversion            # drops the -g<commit> part and the trailing +
-          D=arch/arm64/configs/gta7lite_defconfig
-          sed -i '/^CONFIG_LOCALVERSION[=_]/d; /^# CONFIG_LOCALVERSION_AUTO/d' "$D"
-          printf 'CONFIG_LOCALVERSION="%s"\n# CONFIG_LOCALVERSION_AUTO is not set\n' "$KERNEL_NAME" >> "$D"
-          echo "Kernel name: 4.19.325$KERNEL_NAME"
 
       - name: Build kernel (4.19.325)
         if: inputs.kernel_base == '4.19.325'
