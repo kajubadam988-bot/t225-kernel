@@ -147,6 +147,10 @@ jobs:
           grep -q 'KCFLAGS=-w Image.gz' scripts/02_build.sh
           # Wi-Fi/BT are built in here, so the stock-module CRC override must not run
           sed -i '/apply_crc_overrides.py/d' scripts/03_package.sh
+          # KernelSU-Next adds path_umount() etc. while make reads its Kbuild; with parallel jobs
+          # fs/namespace.o can be compiled before that. Run it once before the main build.
+          sed -i '/^make O=out -j/i make O=out KCFLAGS=-w drivers/kernelsu/ >> "$WORK/build.log" 2>\&1 || true' scripts/02_build.sh
+          grep -q '^make O=out KCFLAGS=-w drivers/kernelsu/' scripts/02_build.sh
 
       # ---------- 4.19.325 source (already has BakaSU, SUSFS; Wi-Fi/BT drivers built in) ----------
       - name: Setup 4.19.325 (source, build files, clang 16)
