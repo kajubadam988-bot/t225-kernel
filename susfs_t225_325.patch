@@ -189,7 +189,7 @@ diff -ruN -x '*.orig' -x '*.rej' orig/fs/namei.c src/fs/namei.c
 @@ -1741,12 +1820,19 @@
  	struct dentry *dentry, *old;
  	struct inode *inode = dir->d_inode;
- 	DECLARE_WAIT_QUEUE_HEAD_ONSTACK(wq);
+ 	DECLARE_SWAIT_QUEUE_HEAD_ONSTACK(wq);
 +#ifdef CONFIG_KSU_SUSFS_SUS_PATH
 +	bool found_sus_path = false;
 +	bool is_nd_flags_lookup_last = (flags & ND_FLAGS_LOOKUP_LAST);
@@ -282,7 +282,7 @@ diff -ruN -x '*.orig' -x '*.rej' orig/fs/namei.c src/fs/namei.c
 @@ -3254,15 +3378,39 @@
  	int error, create_error = 0;
  	umode_t mode = op->mode;
- 	DECLARE_WAIT_QUEUE_HEAD_ONSTACK(wq);
+ 	DECLARE_SWAIT_QUEUE_HEAD_ONSTACK(wq);
 +#ifdef CONFIG_KSU_SUSFS_SUS_PATH
 +	bool found_sus_path = false;
 +	bool is_nd_state_open_last = (nd->state & ND_STATE_OPEN_LAST);
@@ -6663,14 +6663,3 @@ diff -ruN -x '*.orig' -x '*.rej' orig/security/selinux/avc.c src/security/selinu
  	BUG_ON(!tclass || tclass >= ARRAY_SIZE(secclass_map));
  	audit_log_format(ab, " tclass=%s", secclass_map[tclass-1].name);
  }
-diff -ruN orig/drivers/char/Kconfig src/drivers/char/Kconfig
---- orig/drivers/char/Kconfig
-+++ src/drivers/char/Kconfig
-@@ -575,4 +575,5 @@
- 	device randomness. Say Y here to assume the entropy provided by the
- 	booloader is trustworthy so it will be added to the kernel's entropy
- 	pool. Otherwise, say N here so it will be regarded as device input that
--	only mixes the entropy pool.
-\ No newline at end of file
-+	only mixes the entropy pool.
-+endmenu
